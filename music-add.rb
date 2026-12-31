@@ -122,8 +122,7 @@ puts "Reading tracks folder..."
 existing_tracks = {}
 Walk.walk(DBT) do |path,dirs,files|
   files.each do |file|
-    ogpath = File.join(path,file)
-    existing_tracks[ogpath] = 1
+    existing_tracks[file] = 1
   end
 end
 puts "  Logged #{existing_tracks.length} existing tracks."
@@ -132,8 +131,7 @@ puts "Reading samples folder..."
 existing_samples = {}
 Walk.walk(DBS) do |path,dirs,files|
   files.each do |file|
-    ogpath = File.join(path,file)
-    existing_samples[ogpath] = 1
+    existing_samples[file] = 1
   end
 end
 puts "  Logged #{existing_samples.length} existing samples."
