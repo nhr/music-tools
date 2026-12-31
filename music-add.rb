@@ -8,19 +8,80 @@ require "taglib"
 require "tty-prompt"
 require "walk"
 
-DL = "/Users/hripps/Downloads"
-DBT = "/Users/hripps/Music/DJDB/Tracks"
-DBS = "/Users/hripps/Music/DJDB/Samples"
-DA = "/Users/hripps/Music/Music/Media.localized/Music"
-DF = "/Users/hripps/.music-history.sqlite"
+DL = "#{Dir.home}/Downloads"
+DBT = "#{Dir.home}/Music/DJDB/Tracks"
+DBS = "#{Dir.home}/Music/DJDB/Samples"
+DA = "#{Dir.home}/Music/Music/Media.localized/Music"
+DF = "#{Dir.home}/.music-history.sqlite"
 VALID = ['mp3','m4a','wav','aiff']
 FN_REGEX = /^\d+\w+.+$/
+
+# Apple's genre codes (geID), learned from files that have both the code and the name
+APPLE_GENRES = {
+  2 => "Blues",
+  3 => "Comedy",
+  4 => "Children's Music",
+  5 => "Classical",
+  6 => "Country",
+  7 => "Electronic",
+  8 => "Holiday",
+  10 => "Singer/Songwriter",
+  11 => "Jazz",
+  12 => "Latin",
+  13 => "New Age",
+  14 => "Pop",
+  15 => "R&B/Soul",
+  16 => "Soundtrack",
+  17 => "Dance",
+  18 => "Hip-Hop/Rap",
+  19 => "Worldwide",
+  20 => "Alternative",
+  21 => "Rock",
+  22 => "Christian",
+  23 => "Vocal",
+  24 => "Reggae",
+  29 => "Anime",
+  50 => "Fitness & Workout",
+  51 => "K-Pop",
+  53 => "Instrumental",
+  1004 => "Indie Rock",
+  1006 => "Punk",
+  1044 => "Breakbeat",
+  1046 => "Garage",
+  1048 => "House",
+  1049 => "Jungle/Drum'n'bass",
+  1050 => "Techno",
+  1051 => "Trance",
+  1058 => "Electronica",
+  1067 => "Traditional Folk",
+  1073 => "Hip-Hop",
+  1076 => "Rap",
+  1117 => "Pop Latino",
+  1119 => "Urbano latino",
+  1133 => "Pop/Rock",
+  1136 => "Contemporary R&B",
+  1137 => "Disco",
+  1139 => "Funk",
+  1143 => "Soul",
+  1152 => "Hard Rock",
+  1153 => "Metal",
+  1166 => "Musicals",
+  1169 => "Soundtrack",
+  1176 => "Vocal Pop",
+  1189 => "Traditional Celtic",
+  1197 => "Arabic",
+  1221 => "Bossa Nova",
+  1289 => "Folk",
+  100014 => "Dubstep",
+  100020 => "Indie Pop",
+}
 
 # Configure transliteration
 I18n.config.available_locales = :en
 
 def sanitize_filename(filename)
-  return I18n.transliterate(filename.gsub('/','-'))
+  # Composed characters first, or an accent stored separately turns into '?'
+  return I18n.transliterate(filename.unicode_normalize(:nfc).gsub('/','-'))
 end
 
 def sanitize(text)
@@ -55,6 +116,63 @@ def infer_apple_music_artist(fpath)
   return artist
 end
 
+def normalize(filename)
+  # The Mac's file system treats these as the same name
+  return filename.unicode_normalize(:nfc).downcase
+end
+
+def simplify(text)
+  return text.unicode_normalize(:nfc).downcase.gsub(/[^[:alnum:]]/,'')
+end
+
+# Apple's sorting fields leave out a leading article: "City" for "The City".
+# The original title and artist are still in the file and folder names.
+def restore_article(sort_name, original)
+  article = original[/\A(The|An|A) /i]
+  return sort_name if article.nil? or sort_name.downcase.start_with?(article.downcase)
+  rest = simplify(original.delete_prefix(article))
+  return sort_name if rest == '' or not simplify(sort_name).start_with?(rest)
+  return article + sort_name
+end
+
+def mp4_text(item_map, key)
+  value = item_map.has_key?(key) ? item_map[key].to_string_list[0] : nil
+  return value.nil? ? '' : value.strip
+end
+
+# New iTunes purchases only have sorting fields and a genre code, which rekordbox does not read.
+# Fills in the normal fields where they are empty, and never changes one that has a value.
+def fill_m4a_tags(fpath, song)
+  return unless song[:suffix] == 'm4a'
+  filled = []
+  TagLib::MP4::File.open(fpath) do |file|
+    items = file.tag.item_map
+    wanted = { '©nam' => song[:title], '©ART' => song[:artist], '©gen' => song[:apple_genre] }
+    wanted.each do |key, value|
+      next if value.nil? or value == '' or mp4_text(items.to_h, key) != ''
+      items.insert(key, TagLib::MP4::Item.from_string_list([value]))
+      filled << { '©nam' => 'title', '©ART' => 'artist', '©gen' => 'genre' }[key]
+    end
+    if filled.length > 0 and not file.save
+      puts "    Could not save tags: #{fpath}"
+      return
+    end
+    filled << 'NO GENRE FOUND' if mp4_text(items.to_h, '©gen') == ''
+  end
+  puts "    Tags: #{filled.join(', ')}" if filled.length > 0
+end
+
+# Moves or copies a file, but never over an existing one
+def place(source, folder, filename, move)
+  target = File.join(folder, filename)
+  if File.exist?(target)
+    puts "  Skipped, already exists: #{filename}"
+    return nil
+  end
+  move ? FileUtils.mv(source, target) : FileUtils.cp(source, target)
+  return target
+end
+
 def get_info(fpath,file,suffix,apple_music)
   info = {
     :ogpath => fpath,
@@ -67,16 +185,23 @@ def get_info(fpath,file,suffix,apple_music)
     :newname => '',
     :complete => false,
     :sample => false,
+    :apple_genre => '',
   }
   found_name = false
   begin
     if suffix == 'm4a'
       TagLib::MP4::File.open(fpath) do |file|
         item_map = file.tag.item_map.to_h
-        artist_key = item_map.has_key?('©ART') ? '©ART' : 'soar'
-        title_key = item_map.has_key?('©nam') ? '©nam' : 'sonm'
-        info[:artist] = item_map[artist_key].nil? ? '' : item_map[artist_key].to_string_list[0]
-        info[:title] = item_map[title_key].nil? ? '' : item_map[title_key].to_string_list[0]
+        info[:artist] = mp4_text(item_map, '©ART')
+        info[:title] = mp4_text(item_map, '©nam')
+        if info[:artist] == ''
+          info[:artist] = mp4_text(item_map, 'soar')
+          info[:artist] = restore_article(info[:artist], infer_apple_music_artist(fpath)) if apple_music
+        end
+        if info[:title] == ''
+          info[:title] = restore_article(mp4_text(item_map, 'sonm'), File.basename(fpath, '.*').sub(/\A(\d+-)?\d+ /,''))
+        end
+        info[:apple_genre] = APPLE_GENRES.fetch(item_map['geID'].to_int, '') if item_map.has_key?('geID')
       end
       if not info[:title] == '' and not info[:title].nil?
         found_name = true
@@ -122,8 +247,7 @@ puts "Reading tracks folder..."
 existing_tracks = {}
 Walk.walk(DBT) do |path,dirs,files|
   files.each do |file|
-    ogpath = File.join(path,file)
-    existing_tracks[ogpath] = 1
+    existing_tracks[normalize(file)] = 1
   end
 end
 puts "  Logged #{existing_tracks.length} existing tracks."
@@ -132,8 +256,7 @@ puts "Reading samples folder..."
 existing_samples = {}
 Walk.walk(DBS) do |path,dirs,files|
   files.each do |file|
-    ogpath = File.join(path,file)
-    existing_samples[ogpath] = 1
+    existing_samples[normalize(file)] = 1
   end
 end
 puts "  Logged #{existing_samples.length} existing samples."
@@ -141,6 +264,7 @@ puts "  Logged #{existing_samples.length} existing samples."
 puts "Handling Downloads folder..."
 found  = []
 errors = []
+dupes  = []
 Walk.walk(DL) do |path,dirs,files|
   files.each do |file|
     suffix = file.split('.')[-1].downcase
@@ -148,18 +272,23 @@ Walk.walk(DL) do |path,dirs,files|
     ogpath = File.join(path,file)
     song = get_info(ogpath,file,suffix,false)
     new_filename = song[:newname] != '' ? song[:newname] : file
-    if song[:sample] == true and existing_samples.has_key?(new_filename)
-      errors << "#{ogpath} - sample name collision '#{new_filename}'"
-    elsif song [:complete] == true and existing_tracks.has_key?(new_filename)
-      errors << "#{ogpath} - track name collision '#{new_filename}'"
+    existing = song[:sample] ? existing_samples : existing_tracks
+    if (song[:sample] or song[:complete]) and existing.has_key?(normalize(new_filename))
+      dupes << "#{ogpath} - already have '#{new_filename}'"
+      next
     end
     if song[:sample] == false and song[:complete] == false
       errors << "#{ogpath} - could not infer track info; fix tags"
     end
+    existing[normalize(new_filename)] = 1 if song[:sample] or song[:complete]
     found << song
   end
 end
 puts "  Found #{found.length} new downloaded tracks."
+if dupes.length > 0
+  puts "  Left in Downloads because the name is already taken:"
+  dupes.each{ |dupe| puts "  - #{dupe}" }
+end
 
 if errors.length > 0
   puts "Errors encountered with new files."
@@ -172,12 +301,10 @@ end
 puts "Adding new files to library directories."
 found.each do |song|
   new_filename = song[:newname] != '' ? song[:newname] : song[:file]
-  if song[:sample] == true
-    FileUtils.mv(song[:ogpath],File.join(DBS,new_filename))
-  elsif song[:complete] == true
-    FileUtils.mv(song[:ogpath],File.join(DBT,new_filename))
-  end
+  target = place(song[:ogpath], song[:sample] ? DBS : DBT, new_filename, true)
+  next if target.nil?
   puts "  * #{new_filename}"
+  fill_m4a_tags(target, song)
 end
 
 puts "Handling Apple Music folder..."
@@ -205,20 +332,32 @@ new_apple.keys.each do |apath|
   add_to_db = true
   if prompt.yes?("  Sync '#{song[:title]}' by '#{song[:artist]}'?")
     if song[:sample] == true
-      if existing_samples.has_key?(new_filename)
+      if existing_samples.has_key?(normalize(new_filename))
         puts "  Cannot add new sample - naming collision: #{new_filename}"
         add_to_db = false
       else
-        FileUtils.cp(apath,File.join(DBS,new_filename))
-        puts "  Added as new sample track."
+        target = place(apath, DBS, new_filename, false)
+        if target.nil?
+          add_to_db = false
+        else
+          existing_samples[normalize(new_filename)] = 1
+          puts "  Added as new sample track."
+          fill_m4a_tags(target, song)
+        end
       end
     elsif song[:complete] == true
-      if existing_tracks.has_key?(new_filename)
+      if existing_tracks.has_key?(normalize(new_filename))
         puts "  Cannot add new track - naming collision: #{new_filename}"
         add_to_db = false
       else
-        FileUtils.cp(apath,File.join(DBT,new_filename))
-        puts "  Added as new music track."
+        target = place(apath, DBT, new_filename, false)
+        if target.nil?
+          add_to_db = false
+        else
+          existing_tracks[normalize(new_filename)] = 1
+          puts "  Added as new music track."
+          fill_m4a_tags(target, song)
+        end
       end
     else
       puts "  Could not determine name / type for this track; skipping it - #{apath}"
