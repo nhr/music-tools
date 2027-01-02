@@ -7,6 +7,8 @@ require "sqlite3"
 require "taglib"
 require "tty-prompt"
 require "walk"
+# music-add is usually started through a symlink
+require File.join(File.dirname(File.realpath(__FILE__)), "genre_lookup")
 
 DL = "#{Dir.home}/Downloads"
 DBT = "#{Dir.home}/Music/DJDB/Tracks"
@@ -142,12 +144,18 @@ end
 
 # New iTunes purchases only have sorting fields and a genre code, which rekordbox does not read.
 # Fills in the normal fields where they are empty, and never changes one that has a value.
+# Broad genres such as "Dance" are looked up on Discogs first.
 def fill_m4a_tags(fpath, song)
   return unless song[:suffix] == 'm4a'
   filled = []
+  note = nil
   TagLib::MP4::File.open(fpath) do |file|
     items = file.tag.item_map
-    wanted = { '©nam' => song[:title], '©ART' => song[:artist], '©gen' => song[:apple_genre] }
+    genre = song[:apple_genre]
+    if genre != '' and mp4_text(items.to_h, '©gen') == ''
+      genre, note = GenreLookup.improve(song[:artist], song[:title], genre)
+    end
+    wanted = { '©nam' => song[:title], '©ART' => song[:artist], '©gen' => genre }
     wanted.each do |key, value|
       next if value.nil? or value == '' or mp4_text(items.to_h, key) != ''
       items.insert(key, TagLib::MP4::Item.from_string_list([value]))
@@ -160,6 +168,7 @@ def fill_m4a_tags(fpath, song)
     filled << 'NO GENRE FOUND' if mp4_text(items.to_h, '©gen') == ''
   end
   puts "    Tags: #{filled.join(', ')}" if filled.length > 0
+  puts "    Genre: #{note}" if note
 end
 
 # Moves or copies a file, but never over an existing one
